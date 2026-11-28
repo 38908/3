@@ -10,57 +10,17 @@
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
-#include <CommonCrypto/CommonCryptor.h>
-#include <CommonCrypto/CommonHMAC.h>
 #include "crypt.h"
 
 #define INPUT_RATE 44100
 #define OUTPUT_RATE 48000
 #define INPUT_CHANNELS 2
-#define PREBUFFER_BLOCKS 20
 #define PACKET_INTERVAL_NS 10000000L
 
 static int socket_fd = -1;
 static FILE *received_file;
 static atomic_int sending_done = 0;
 static atomic_int receive_failed = 0;
-
-static int crypt_aes(int encrypt, const unsigned char *key,
-                     const unsigned char *iv, const unsigned char *input,
-                     unsigned char *output)
-{
-    CCCryptorRef context = NULL;
-    unsigned char extra[16];
-    size_t written = 0, final = 0;
-
-    CCCryptorStatus status =
-        CCCryptorCreateWithMode(encrypt ? kCCEncrypt : kCCDecrypt,
-            kCCModeCTR, kCCAlgorithmAES, ccNoPadding, iv, key, 32,
-            NULL, 0, 0, kCCModeOptionCTR_BE, &context);
-
-    if (status != kCCSuccess) {
-        if (context)
-            CCCryptorRelease(context);
-        return -1;
-    }
-
-    status = CCCryptorUpdate(context, input, BLOCK_SIZE, output,
-                             BLOCK_SIZE, &written);
-    if (status == kCCSuccess)
-        status = CCCryptorFinal(context, extra, sizeof extra, &final);
-
-    CCCryptorRelease(context);
-    return status == kCCSuccess && written == BLOCK_SIZE && final == 0
-           ? 0 : -1;
-}
-
-static int make_mac(const unsigned char *key, const unsigned char *packet,
-                    unsigned char *tag)
-{
-    CCHmac(kCCHmacAlgSHA256, key, 32, packet,
-           IV_SIZE + SEQ_SIZE + BLOCK_SIZE, tag);
-    return 0;
-}
 
 static uint16_t read_le16(const unsigned char *data)
 {
@@ -235,7 +195,6 @@ int main(int argc, char **argv)
     pthread_t receiver;
     struct timespec next_send;
     uint64_t input_frames, output_frames, output_frame = 0;
-    unsigned long blocks_sent = 0;
 
     if (argc != 2 || inet_pton(AF_INET, argv[1], &server.sin_addr) != 1) {
         fprintf(stderr, "usage: %s SERVER_IP\n", argv[0]);
@@ -298,6 +257,11 @@ int main(int argc, char **argv)
     transmit_sequence =
         (uint64_t)now.tv_sec * 1000000000ULL + (uint64_t)now.tv_nsec;
 
+    if (clock_gettime(CLOCK_MONOTONIC, &next_send) < 0) {
+        perror("clock_gettime");
+        goto done;
+    }
+
     received_file = fopen("openbsd-audio.raw", "wb");
     if (!received_file) {
         perror("openbsd-audio.raw");
@@ -324,8 +288,7 @@ int main(int argc, char **argv)
             ++samples;
         }
 
-        if (blocks_sent >= PREBUFFER_BLOCKS &&
-            wait_until(&next_send) < 0) {
+        if (wait_until(&next_send) < 0) {
             perror("packet pacing");
             goto done;
         }
@@ -340,16 +303,7 @@ int main(int argc, char **argv)
             goto done;
         }
 
-        ++blocks_sent;
-        if (blocks_sent == PREBUFFER_BLOCKS) {
-            if (clock_gettime(CLOCK_MONOTONIC, &next_send) < 0) {
-                perror("clock_gettime");
-                goto done;
-            }
-            advance_deadline(&next_send);
-        } else if (blocks_sent > PREBUFFER_BLOCKS) {
-            advance_deadline(&next_send);
-        }
+        advance_deadline(&next_send);
     }
 
     result = 0;
