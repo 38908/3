@@ -2,165 +2,32 @@ on:
   workflow_dispatch:
 
 jobs:
-  test:
+  send:
     runs-on: macos-latest
-    timeout-minutes: 1
     steps:
+      - uses: actions/checkout@v4
+
       - env:
-          AUDIO_KEY_HEX: ${{ secrets.AUDIO_KEY_HEX }}
+          KEY_HEX: ${{ secrets.KEY_HEX }}
+        run: |
+          python3 - <<'PY'
+          import os
+
+          key = bytes.fromhex(os.environ["KEY_HEX"])
+          if len(key) != 128:
+              raise ValueError("KEY_HEX must encode exactly 128 bytes")
+
+          with open("key.h", "w") as f:
+              f.write("#ifndef KEY_H\n#define KEY_H\n")
+              f.write("static const unsigned char key[128] = {\n")
+              for i in range(0, 128, 16):
+                  row = ", ".join(f"0x{b:02x}" for b in key[i:i + 16])
+                  f.write(f"    {row},\n")
+              f.write("};\n#endif\n")
+          PY
+
+      - env:
           SERVER_IP: ${{ secrets.SERVER_IP }}
         run: |
-          cat > mac_client.c <<'EOF'
-          #include <CommonCrypto/CommonCryptor.h>
-          #include <CommonCrypto/CommonHMAC.h>
-          #include <arpa/inet.h>
-          #include <mach/mach_time.h>
-          #include <math.h>
-          #include <stdint.h>
-          #include <stdlib.h>
-          #include <string.h>
-          #include <sys/socket.h>
-          #include <unistd.h>
-
-          #define KEY_SIZE 128
-          #define IV_SIZE 16
-          #define SEQ_SIZE 8
-          #define BLOCK_SIZE 960
-          #define TAG_SIZE 32
-          #define PACKET_SIZE (IV_SIZE + SEQ_SIZE + BLOCK_SIZE + TAG_SIZE)
-          #define SAMPLES_PER_PACKET 480
-          #define PACKET_COUNT 500
-
-          static int hex_value(char c)
-          {
-              if (c >= '0' && c <= '9') return c - '0';
-              if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-              if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-              return -1;
-          }
-
-          static int load_key(const char *hex, unsigned char key[KEY_SIZE])
-          {
-              if (!hex || strlen(hex) != KEY_SIZE * 2) return -1;
-
-              for (int i = 0; i < KEY_SIZE; ++i) {
-                  int hi = hex_value(hex[2 * i]);
-                  int lo = hex_value(hex[2 * i + 1]);
-                  if (hi < 0 || lo < 0) return -1;
-                  key[i] = (unsigned char)((hi << 4) | lo);
-              }
-              return 0;
-          }
-
-          static int encrypt_block(const unsigned char *key,
-                                   const unsigned char *iv,
-                                   const unsigned char *input,
-                                   unsigned char *output)
-          {
-              CCCryptorRef context = NULL;
-              unsigned char extra[16];
-              size_t written = 0, final = 0;
-
-              CCCryptorStatus status =
-                  CCCryptorCreateWithMode(kCCEncrypt, kCCModeCTR,
-                      kCCAlgorithmAES, ccNoPadding, iv, key, 32,
-                      NULL, 0, 0, kCCModeOptionCTR_BE, &context);
-              if (status != kCCSuccess) return -1;
-
-              status = CCCryptorUpdate(context, input, BLOCK_SIZE, output,
-                                       BLOCK_SIZE, &written);
-              if (status == kCCSuccess)
-                  status = CCCryptorFinal(context, extra, sizeof extra, &final);
-
-              CCCryptorRelease(context);
-              return status == kCCSuccess &&
-                     written == BLOCK_SIZE && final == 0 ? 0 : -1;
-          }
-
-          static int make_packet(const unsigned char *key, uint64_t sequence,
-                                 const unsigned char *audio,
-                                 unsigned char packet[PACKET_SIZE])
-          {
-              arc4random_buf(packet, IV_SIZE);
-
-              for (int i = SEQ_SIZE - 1; i >= 0; --i) {
-                  packet[IV_SIZE + i] = (unsigned char)sequence;
-                  sequence >>= 8;
-              }
-
-              unsigned char *ciphertext = packet + IV_SIZE + SEQ_SIZE;
-              if (encrypt_block(key + 64, packet, audio, ciphertext) != 0)
-                  return -1;
-
-              CCHmac(kCCHmacAlgSHA256, key + 32, 32, packet,
-                     IV_SIZE + SEQ_SIZE + BLOCK_SIZE,
-                     ciphertext + BLOCK_SIZE);
-              return 0;
-          }
-
-          int main(void)
-          {
-              const char *key_hex = getenv("AUDIO_KEY_HEX");
-              const char *server_ip = getenv("SERVER_IP");
-              unsigned char key[KEY_SIZE];
-              struct sockaddr_in peer = {
-                  .sin_family = AF_INET,
-                  .sin_port = htons(49321)
-              };
-
-              if (load_key(key_hex, key) != 0 || !server_ip ||
-                  inet_pton(AF_INET, server_ip, &peer.sin_addr) != 1)
-                  return 2;
-
-              int fd = socket(AF_INET, SOCK_DGRAM, 0);
-              if (fd < 0 ||
-                  connect(fd, (struct sockaddr *)&peer, sizeof peer) < 0) {
-                  if (fd >= 0) close(fd);
-                  memset(key, 0, sizeof key);
-                  return 1;
-              }
-
-              mach_timebase_info_data_t timebase;
-              if (mach_timebase_info(&timebase) != KERN_SUCCESS) {
-                  close(fd);
-                  memset(key, 0, sizeof key);
-                  return 1;
-              }
-
-              uint64_t interval_ticks =
-                  10000000ULL * timebase.denom / timebase.numer;
-              uint64_t start = mach_absolute_time();
-              const double pi = 3.14159265358979323846;
-
-              for (uint64_t packet_no = 0; packet_no < PACKET_COUNT;
-                   ++packet_no) {
-                  unsigned char audio[BLOCK_SIZE];
-                  unsigned char packet[PACKET_SIZE];
-
-                  for (int i = 0; i < SAMPLES_PER_PACKET; ++i) {
-                      uint64_t n = packet_no * SAMPLES_PER_PACKET + (uint64_t)i;
-                      int16_t sample = (int16_t)(4000.0 *
-                          sin(2.0 * pi * 440.0 * (double)n / 48000.0));
-                      audio[2 * i] = (unsigned char)sample;
-                      audio[2 * i + 1] =
-                          (unsigned char)((uint16_t)sample >> 8);
-                  }
-
-                  if (make_packet(key, packet_no, audio, packet) != 0 ||
-                      send(fd, packet, sizeof packet, 0) !=
-                          (ssize_t)sizeof packet) {
-                      close(fd);
-                      memset(key, 0, sizeof key);
-                      return 1;
-                  }
-
-                  (void)mach_wait_until(start + interval_ticks * (packet_no + 1));
-              }
-
-              close(fd);
-              memset(key, 0, sizeof key);
-              return 0;
-          }
-          EOF
-          clang -O2 -Wall -Wextra mac_client.c -lm -o mac-client
-          ./mac-client
+          clang -O2 -o tone tone.c -lm
+          ./tone "$SERVER_IP"
