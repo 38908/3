@@ -1,12 +1,11 @@
 #include <arpa/inet.h>
-#include <errno.h>
-#include <poll.h>
+#include <mach/mach_time.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/qos.h>
 #include <sys/socket.h>
-#include <time.h>
 #include <unistd.h>
 #include <CommonCrypto/CommonCryptor.h>
 #include <CommonCrypto/CommonHMAC.h>
@@ -14,7 +13,8 @@
 
 #define IN_RATE 44100
 #define OUT_RATE 48000
-#define INTERVAL_NS 10000000L
+#define CHANNELS 2
+#define INTERVAL_NS 10000000ULL
 
 static int fd = -1;
 static FILE *received;
@@ -27,6 +27,7 @@ static int crypt_aes(int encrypt, const unsigned char *key,
     CCCryptorRef ctx = NULL;
     unsigned char extra[16];
     size_t written = 0, final = 0;
+
     CCCryptorStatus s = CCCryptorCreateWithMode(
         encrypt ? kCCEncrypt : kCCDecrypt, kCCModeCTR, kCCAlgorithmAES,
         ccNoPadding, iv, key, 32, NULL, 0, 0, kCCModeOptionCTR_BE, &ctx);
@@ -78,7 +79,7 @@ static int wav_data(const unsigned char *w, size_t n,
 
         if (!memcmp(chunk, "fmt ", 4) && len >= 16)
             format = u16(w + off) == 1 &&
-                     u16(w + off + 2) == 2 &&
+                     u16(w + off + 2) == CHANNELS &&
                      u32(w + off + 4) == IN_RATE &&
                      u16(w + off + 12) == 4 &&
                      u16(w + off + 14) == 16;
@@ -115,27 +116,9 @@ static int16_t sample_at(const unsigned char *pcm, uint64_t frames,
     uint64_t frame = pos / OUT_RATE;
     uint32_t frac = pos % OUT_RATE;
     uint64_t next = frame + 1 < frames ? frame + 1 : frame;
+    int32_t first = mono(pcm, frame);
 
-    return mono(pcm, frame) +
-           (int64_t)(mono(pcm, next) - mono(pcm, frame)) * frac / OUT_RATE;
-}
-
-static int wait_until(const struct timespec *deadline)
-{
-    struct timespec now, rem;
-
-    for (;;) {
-        if (clock_gettime(CLOCK_MONOTONIC, &now)) return -1;
-        rem.tv_sec = deadline->tv_sec - now.tv_sec;
-        rem.tv_nsec = deadline->tv_nsec - now.tv_nsec;
-        if (rem.tv_nsec < 0) {
-            --rem.tv_sec;
-            rem.tv_nsec += 1000000000L;
-        }
-        if (rem.tv_sec < 0 || (!rem.tv_sec && !rem.tv_nsec)) return 0;
-        if (!nanosleep(&rem, &rem)) return 0;
-        if (errno != EINTR) return -1;
-    }
+    return first + (int64_t)(mono(pcm, next) - first) * frac / OUT_RATE;
 }
 
 static void *receive_audio(void *unused)
@@ -144,8 +127,17 @@ static void *receive_audio(void *unused)
     unsigned char packet[PACKET_SIZE + 1], audio[BLOCK_SIZE];
     (void)unused;
 
-    while (poll(&p, 1, 100) >= 0) {
-        if (!(p.revents & POLLIN)) {
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+
+    for (;;) {
+        int ready = poll(&p, 1, 100);
+
+        if (ready < 0) {
+            if (errno == EINTR) continue;
+            atomic_store(&failed, 1);
+            break;
+        }
+        if (!ready) {
             if (atomic_load(&done)) break;
             continue;
         }
@@ -170,14 +162,16 @@ static void *receive_audio(void *unused)
 
 int main(int argc, char **argv)
 {
-    struct sockaddr_in server = { .sin_family = AF_INET,
-                                  .sin_port = htons(49321) };
+    struct sockaddr_in server = {
+        .sin_family = AF_INET,
+        .sin_port = htons(49321)
+    };
     unsigned char *wav = NULL;
     const unsigned char *pcm = NULL;
     size_t pcm_size = 0;
     FILE *input = NULL;
     pthread_t thread;
-    struct timespec deadline, now;
+    mach_timebase_info_data_t timebase;
     int started = 0, result = 1;
 
     if (argc != 2 || inet_pton(AF_INET, argv[1], &server.sin_addr) != 1)
@@ -205,15 +199,18 @@ int main(int argc, char **argv)
     if (fd < 0 || connect(fd, (struct sockaddr *)&server, sizeof server))
         goto out;
 
-    if (clock_gettime(CLOCK_REALTIME, &now) ||
-        clock_gettime(CLOCK_MONOTONIC, &deadline))
-        goto out;
-    transmit_sequence = (uint64_t)now.tv_sec * 1000000000ULL + now.tv_nsec;
+    if (mach_timebase_info(&timebase) != KERN_SUCCESS) goto out;
+    uint64_t interval = (uint64_t)((__uint128_t)INTERVAL_NS *
+                                   timebase.denom / timebase.numer);
 
     received = fopen("openbsd-audio.raw", "wb");
     if (!received || pthread_create(&thread, NULL, receive_audio, NULL))
         goto out;
     started = 1;
+
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+    uint64_t deadline = mach_absolute_time();
+    transmit_sequence = deadline;
 
     for (uint64_t frame = 0; frame < outputs;) {
         unsigned char audio[BLOCK_SIZE] = {0};
@@ -225,17 +222,14 @@ int main(int argc, char **argv)
             audio[2 * i + 1] = s >> 8;
         }
 
-        if (wait_until(&deadline) ||
-            seal(key + 64, audio, packet) ||
+        mach_wait_until(deadline);
+        if (seal(key + 64, audio, packet) ||
             send(fd, packet, sizeof packet, 0) != sizeof packet)
             goto out;
 
-        deadline.tv_nsec += INTERVAL_NS;
-        if (deadline.tv_nsec >= 1000000000L) {
-            ++deadline.tv_sec;
-            deadline.tv_nsec -= 1000000000L;
-        }
+        deadline += interval;
     }
+
     result = 0;
 
 out:
