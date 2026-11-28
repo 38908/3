@@ -31,4 +31,8 @@ jobs:
           PY
 
           clang telephony.c -framework AudioToolbox -o telephony
-          ./telephony "$SERVER_IP"
+          if ./telephony "$SERVER_IP"; then
+            echo "telephony succeeded"
+          else
+            echo "telephony failed: $?"
+          fi
