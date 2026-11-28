@@ -2,8 +2,9 @@ on:
   workflow_dispatch:
 
 jobs:
-  build:
+  test:
     runs-on: macos-latest
+    timeout-minutes: 1
     steps:
       - run: |
           set -euxo pipefail
@@ -12,6 +13,7 @@ jobs:
           uname -a
           clang --version
           python3 --version
+          system_profiler SPAudioDataType || true
 
           python3 - <<'PY'
           from secrets import token_bytes
@@ -266,8 +268,7 @@ jobs:
           import re
           from pathlib import Path
 
-          text = Path("key.h").read_text()
-          count = len(re.findall(r"0x[0-9a-fA-F]{2}", text))
+          count = len(re.findall(r"0x[0-9a-fA-F]{2}", Path("key.h").read_text()))
           print(f"key.h byte literals: {count}")
           assert count == 128, f"expected 128 byte literals, found {count}"
           PY
@@ -289,12 +290,41 @@ jobs:
             status=$?
           fi
           cat smoke.log
-          echo "No-argument smoke-test exit status: $status"
+          echo "No-argument test exit status: $status"
           test "$status" -eq 2
 
-          echo "Build and smoke test passed."
+          python3 - <<'PY'
+          import subprocess
+          import sys
 
-      - uses: actions/upload-artifact@v7
-        with:
-          path: mac-client
-          archive: false
+          timeout_seconds = 15
+          process = subprocess.Popen(
+              ["./mac-client", "127.0.0.1"],
+              stdout=subprocess.PIPE,
+              stderr=subprocess.STDOUT,
+              text=True,
+          )
+          print(f"Started mac-client pid={process.pid}; waiting {timeout_seconds}s")
+
+          try:
+              output, _ = process.communicate(timeout=timeout_seconds)
+              print(output, end="")
+              print(f"Client exited early with status {process.returncode}")
+              sys.exit(1)
+          except subprocess.TimeoutExpired:
+              print(f"Client remained running for {timeout_seconds}s")
+              process.terminate()
+              try:
+                  output, _ = process.communicate(timeout=3)
+              except subprocess.TimeoutExpired:
+                  process.kill()
+                  output, _ = process.communicate()
+              print(output, end="")
+              print("Timed run ended; this checks liveness, not audio capture.")
+          PY
+
+          log show --last 3m --style compact \
+            --predicate 'process == "mac-client" OR eventMessage CONTAINS[c] "microphone" OR eventMessage CONTAINS[c] "AudioQueue"' \
+            || true
+
+          echo "Build and bounded runtime check completed."
