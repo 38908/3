@@ -20,9 +20,10 @@
 #define PREBUFFER_BLOCKS 20
 #define PACKET_INTERVAL_NS 10000000L
 
+static int socket_fd = -1;
 static FILE *received_file;
-static atomic_int sending_done = ATOMIC_VAR_INIT(0);
-static atomic_int receive_failed = ATOMIC_VAR_INIT(0);
+static atomic_int sending_done = 0;
+static atomic_int receive_failed = 0;
 
 static int crypt_aes(int encrypt, const unsigned char *key,
                      const unsigned char *iv, const unsigned char *input,
@@ -211,6 +212,9 @@ static void *receive_openbsd_audio(void *unused)
             atomic_store(&receive_failed, 1);
             break;
         }
+
+        if (atomic_load(&sending_done))
+            break;
     }
 
     return NULL;
@@ -226,7 +230,6 @@ int main(int argc, char **argv)
     const unsigned char *pcm = NULL;
     size_t pcm_size = 0;
     FILE *input = NULL;
-    int socket_fd = -1;
     int result = 1;
     int receiver_started = 0;
     pthread_t receiver;
