@@ -14,7 +14,6 @@
 
 #define IN_RATE 44100
 #define OUT_RATE 48000
-#define CHANNELS 2
 #define INTERVAL_NS 10000000L
 
 static int fd = -1;
@@ -79,7 +78,7 @@ static int wav_data(const unsigned char *w, size_t n,
 
         if (!memcmp(chunk, "fmt ", 4) && len >= 16)
             format = u16(w + off) == 1 &&
-                     u16(w + off + 2) == CHANNELS &&
+                     u16(w + off + 2) == 2 &&
                      u32(w + off + 4) == IN_RATE &&
                      u16(w + off + 12) == 4 &&
                      u16(w + off + 14) == 16;
@@ -116,17 +115,16 @@ static int16_t sample_at(const unsigned char *pcm, uint64_t frames,
     uint64_t frame = pos / OUT_RATE;
     uint32_t frac = pos % OUT_RATE;
     uint64_t next = frame + 1 < frames ? frame + 1 : frame;
-    int32_t first = mono(pcm, frame);
-    int32_t second = mono(pcm, next);
 
-    return first + (int64_t)(second - first) * frac / OUT_RATE;
+    return mono(pcm, frame) +
+           (int64_t)(mono(pcm, next) - mono(pcm, frame)) * frac / OUT_RATE;
 }
 
 static int wait_until(const struct timespec *deadline)
 {
-    for (;;) {
-        struct timespec now, rem;
+    struct timespec now, rem;
 
+    for (;;) {
         if (clock_gettime(CLOCK_MONOTONIC, &now)) return -1;
         rem.tv_sec = deadline->tv_sec - now.tv_sec;
         rem.tv_nsec = deadline->tv_nsec - now.tv_nsec;
@@ -135,32 +133,9 @@ static int wait_until(const struct timespec *deadline)
             rem.tv_nsec += 1000000000L;
         }
         if (rem.tv_sec < 0 || (!rem.tv_sec && !rem.tv_nsec)) return 0;
-        if (!nanosleep(&rem, NULL)) return 0;
+        if (!nanosleep(&rem, &rem)) return 0;
         if (errno != EINTR) return -1;
     }
-}
-
-static uint64_t slot_at(const struct timespec *start,
-                        const struct timespec *now)
-{
-    int64_t ns = (int64_t)(now->tv_sec - start->tv_sec) * 1000000000LL
-               + now->tv_nsec - start->tv_nsec;
-    return ns > 0 ? (uint64_t)ns / INTERVAL_NS : 0;
-}
-
-static struct timespec slot_deadline(const struct timespec *start,
-                                     uint64_t slot)
-{
-    uint64_t ns = slot * INTERVAL_NS;
-    struct timespec deadline = *start;
-
-    deadline.tv_sec += ns / 1000000000ULL;
-    deadline.tv_nsec += ns % 1000000000ULL;
-    if (deadline.tv_nsec >= 1000000000L) {
-        ++deadline.tv_sec;
-        deadline.tv_nsec -= 1000000000L;
-    }
-    return deadline;
 }
 
 static void *receive_audio(void *unused)
@@ -169,14 +144,8 @@ static void *receive_audio(void *unused)
     unsigned char packet[PACKET_SIZE + 1], audio[BLOCK_SIZE];
     (void)unused;
 
-    for (;;) {
-        int ready = poll(&p, 1, 100);
-        if (ready < 0) {
-            if (errno == EINTR) continue;
-            atomic_store(&failed, 1);
-            break;
-        }
-        if (!ready) {
+    while (poll(&p, 1, 100) >= 0) {
+        if (!(p.revents & POLLIN)) {
             if (atomic_load(&done)) break;
             continue;
         }
@@ -208,7 +177,7 @@ int main(int argc, char **argv)
     size_t pcm_size = 0;
     FILE *input = NULL;
     pthread_t thread;
-    struct timespec start, now;
+    struct timespec deadline, now;
     int started = 0, result = 1;
 
     if (argc != 2 || inet_pton(AF_INET, argv[1], &server.sin_addr) != 1)
@@ -230,14 +199,15 @@ int main(int argc, char **argv)
 
     uint64_t frames = pcm_size / 4;
     uint64_t outputs = frames * OUT_RATE / IN_RATE;
-    uint64_t slots = (outputs + BLOCK_SIZE / 2 - 1) / (BLOCK_SIZE / 2);
     if (!frames) goto out;
 
     fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (fd < 0 || connect(fd, (struct sockaddr *)&server, sizeof server))
         goto out;
 
-    if (clock_gettime(CLOCK_REALTIME, &now)) goto out;
+    if (clock_gettime(CLOCK_REALTIME, &now) ||
+        clock_gettime(CLOCK_MONOTONIC, &deadline))
+        goto out;
     transmit_sequence = (uint64_t)now.tv_sec * 1000000000ULL + now.tv_nsec;
 
     received = fopen("openbsd-audio.raw", "wb");
@@ -245,45 +215,27 @@ int main(int argc, char **argv)
         goto out;
     started = 1;
 
-    if (clock_gettime(CLOCK_MONOTONIC, &start)) goto out;
-
-    for (uint64_t slot = 0; slot < slots;) {
-        struct timespec deadline = slot_deadline(&start, slot);
-
-        if (wait_until(&deadline) || clock_gettime(CLOCK_MONOTONIC, &now))
-            goto out;
-
-        uint64_t current = slot_at(&start, &now);
-        if (current > slot) {
-            slot = current;
-            continue;
-        }
-        if (slot >= slots) break;
-
+    for (uint64_t frame = 0; frame < outputs;) {
         unsigned char audio[BLOCK_SIZE] = {0};
         unsigned char packet[PACKET_SIZE];
-        uint64_t first = slot * (BLOCK_SIZE / 2);
 
-        for (int i = 0; i < BLOCK_SIZE / 2 && first + i < outputs; ++i) {
-            uint16_t s = (uint16_t)sample_at(pcm, frames, first + i);
+        for (int i = 0; i < BLOCK_SIZE / 2 && frame < outputs; ++i) {
+            uint16_t s = (uint16_t)sample_at(pcm, frames, frame++);
             audio[2 * i] = s;
             audio[2 * i + 1] = s >> 8;
         }
 
-        if (seal(key + 64, audio, packet)) goto out;
-        if (clock_gettime(CLOCK_MONOTONIC, &now)) goto out;
-
-        current = slot_at(&start, &now);
-        if (current > slot) {
-            slot = current;
-            continue;
-        }
-
-        if (send(fd, packet, sizeof packet, 0) != sizeof packet)
+        if (wait_until(&deadline) ||
+            seal(key + 64, audio, packet) ||
+            send(fd, packet, sizeof packet, 0) != sizeof packet)
             goto out;
-        ++slot;
-    }
 
+        deadline.tv_nsec += INTERVAL_NS;
+        if (deadline.tv_nsec >= 1000000000L) {
+            ++deadline.tv_sec;
+            deadline.tv_nsec -= 1000000000L;
+        }
+    }
     result = 0;
 
 out:
