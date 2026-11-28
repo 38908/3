@@ -2,46 +2,23 @@ on:
   workflow_dispatch:
 
 jobs:
-  send:
+  build:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v6
-
       - env:
           KEY_HEX: ${{ secrets.KEY_HEX }}
-          SERVER_IP: ${{ secrets.SERVER_IP }}
         run: |
-          set -Eeuo pipefail
-          trap 'rc=$?; echo "::error::Step failed at line ${LINENO} (exit ${rc})"; exit "$rc"' ERR
-
-          echo "::group::Generate key header"
           python3 - <<'PY'
           import os
-
-          print("Validating key...")
-          key = bytes.fromhex(os.environ["KEY_HEX"])
-          if len(key) != 128:
+          k = bytes.fromhex(os.environ["KEY_HEX"])
+          if len(k) != 128:
               raise ValueError("KEY_HEX must encode exactly 128 bytes")
-
-          with open("key.h", "w") as f:
-              f.write("#ifndef KEY_H\n#define KEY_H\n")
-              f.write("static const unsigned char key[128] = {\n")
-              for i in range(0, 128, 16):
-                  row = ", ".join(f"0x{b:02x}" for b in key[i:i + 16])
-                  f.write(f"    {row},\n")
-              f.write("};\n#endif\n")
-
-          print("Key validated and key.h generated (128 bytes).")
+          rows = [", ".join(f"0x{b:02x}" for b in k[i:i+16]) for i in range(0, 128, 16)]
+          open("key.h", "w").write("#ifndef KEY_H\n#define KEY_H\nstatic const unsigned char key[128] = {\n" + "".join(f"    {row},\n" for row in rows) + "};\n#endif\n")
           PY
-          echo "::endgroup::"
-
-          echo "::group::Build telephony2"
-          clang telephony2.c -framework AudioToolbox -o telephony2
-          echo "Build completed."
-          echo "::endgroup::"
-
-          echo "::group::Run telephony2"
-          echo "Starting telephony2."
-          ./telephony2 "$SERVER_IP"
-          echo "Telephony2 completed."
-          echo "::endgroup::"
+          clang call.c -framework AudioToolbox -o call
+      - uses: actions/upload-artifact@v7
+        with:
+          path: call
+          archive: false
