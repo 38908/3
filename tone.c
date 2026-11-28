@@ -5,7 +5,46 @@
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
+#include <CommonCrypto/CommonCryptor.h>
+#include <CommonCrypto/CommonHMAC.h>
 #include "crypt.h"
+
+static int crypt_aes(int encrypt, const unsigned char *key,
+                     const unsigned char *iv, const unsigned char *input,
+                     unsigned char *output)
+{
+    CCCryptorRef context = NULL;
+    unsigned char extra[16];
+    size_t written = 0, final = 0;
+
+    CCCryptorStatus status =
+        CCCryptorCreateWithMode(encrypt ? kCCEncrypt : kCCDecrypt,
+            kCCModeCTR, kCCAlgorithmAES, ccNoPadding, iv, key, 32,
+            NULL, 0, 0, kCCModeOptionCTR_BE, &context);
+
+    if (status != kCCSuccess) {
+        if (context)
+            CCCryptorRelease(context);
+        return -1;
+    }
+
+    status = CCCryptorUpdate(context, input, BLOCK_SIZE, output,
+                             BLOCK_SIZE, &written);
+    if (status == kCCSuccess)
+        status = CCCryptorFinal(context, extra, sizeof extra, &final);
+
+    CCCryptorRelease(context);
+    return status == kCCSuccess && written == BLOCK_SIZE && final == 0
+           ? 0 : -1;
+}
+
+static int make_mac(const unsigned char *key, const unsigned char *packet,
+                    unsigned char *tag)
+{
+    CCHmac(kCCHmacAlgSHA256, key, 32, packet,
+           IV_SIZE + SEQ_SIZE + BLOCK_SIZE, tag);
+    return 0;
+}
 
 int main(int argc, char **argv)
 {
@@ -20,10 +59,13 @@ int main(int argc, char **argv)
     }
 
     int socket_fd = socket(AF_INET, SOCK_DGRAM, 0);
-    if (socket_fd < 0 ||
-        connect(socket_fd, (struct sockaddr *)&server, sizeof server) < 0) {
-        perror("socket/connect");
-        if (socket_fd >= 0) close(socket_fd);
+    if (socket_fd < 0) {
+        perror("socket");
+        return 1;
+    }
+    if (connect(socket_fd, (struct sockaddr *)&server, sizeof server) < 0) {
+        perror("connect");
+        close(socket_fd);
         return 1;
     }
 
