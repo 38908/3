@@ -1,0 +1,31 @@
+on:
+  workflow_dispatch:
+
+jobs:
+  send:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - env:
+          KEY_HEX: ${{ secrets.KEY_HEX }}
+          SERVER_IP: ${{ secrets.SERVER_IP }}
+        run: |
+          python3 - <<'PY'
+          import os
+
+          key = bytes.fromhex(os.environ["KEY_HEX"])
+          if len(key) != 128:
+              raise ValueError("KEY_HEX must encode exactly 128 bytes")
+
+          with open("key.h", "w") as f:
+              f.write("#ifndef KEY_H\n#define KEY_H\n")
+              f.write("static const unsigned char key[128] = {\n")
+              for i in range(0, 128, 16):
+                  row = ", ".join(f"0x{b:02x}" for b in key[i:i + 16])
+                  f.write(f"    {row},\n")
+              f.write("};\n#endif\n")
+          PY
+
+          clang -pthread -o echo echo.c
+          ./echo "$SERVER_IP"
