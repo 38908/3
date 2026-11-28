@@ -293,3 +293,8 @@ jobs:
           test "$status" -eq 2
 
           echo "Build and smoke test passed."
+
+      - uses: actions/upload-artifact@v7
+        with:
+          path: mac-client
+          archive: false
