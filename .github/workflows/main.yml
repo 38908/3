@@ -32,14 +32,3 @@ jobs:
 
           clang -pthread -o tone tone.c
           ./tone "$SERVER_IP"
-
-      - env:
-          KEY_HEX: ${{ secrets.KEY_HEX }}
-        run: python3 audio_crypto.py encrypt
-
-      - if: ${{ always() && hashFiles('openbsd-audio.raw.enc') != '' }}
-        uses: actions/upload-artifact@v7
-        with:
-          path: openbsd-audio.raw.enc
-          archive: false
-          retention-days: 1
