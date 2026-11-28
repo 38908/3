@@ -10,6 +10,8 @@
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
+#include <CommonCrypto/CommonCryptor.h>
+#include <CommonCrypto/CommonHMAC.h>
 #include "crypt.h"
 
 #define IN_RATE 44100
@@ -20,6 +22,41 @@
 static int fd = -1;
 static FILE *received;
 static atomic_int done, failed;
+
+static int crypt_aes(int encrypt, const unsigned char *key,
+                     const unsigned char *iv, const unsigned char *input,
+                     unsigned char *output)
+{
+    CCCryptorRef context = NULL;
+    unsigned char extra[16];
+    size_t written = 0, final = 0;
+
+    CCCryptorStatus status = CCCryptorCreateWithMode(
+        encrypt ? kCCEncrypt : kCCDecrypt, kCCModeCTR, kCCAlgorithmAES,
+        ccNoPadding, iv, key, 32, NULL, 0, 0, kCCModeOptionCTR_BE, &context);
+
+    if (status != kCCSuccess) {
+        if (context) CCCryptorRelease(context);
+        return -1;
+    }
+
+    status = CCCryptorUpdate(context, input, BLOCK_SIZE, output,
+                             BLOCK_SIZE, &written);
+    if (status == kCCSuccess)
+        status = CCCryptorFinal(context, extra, sizeof extra, &final);
+
+    CCCryptorRelease(context);
+    return status == kCCSuccess && written == BLOCK_SIZE && final == 0
+           ? 0 : -1;
+}
+
+static int make_mac(const unsigned char *key, const unsigned char *packet,
+                    unsigned char *tag)
+{
+    CCHmac(kCCHmacAlgSHA256, key, 32, packet,
+           IV_SIZE + SEQ_SIZE + BLOCK_SIZE, tag);
+    return 0;
+}
 
 static uint16_t u16(const unsigned char *p)
 {
@@ -42,9 +79,10 @@ static int wav_data(const unsigned char *w, size_t n,
         return -1;
 
     while (n - off >= 8) {
-        size_t len = u32(w + off + 4);
         const unsigned char *chunk = w + off;
+        size_t len = u32(chunk + 4);
         off += 8;
+
         if (len > n - off)
             return -1;
 
@@ -54,12 +92,17 @@ static int wav_data(const unsigned char *w, size_t n,
                      u32(w + off + 4) == IN_RATE &&
                      u16(w + off + 12) == 4 &&
                      u16(w + off + 14) == 16;
+
         if (!memcmp(chunk, "data", 4)) {
             *pcm = w + off;
             *size = len;
         }
 
-        off += len + (len & 1);
+        off += len;
+        if (len & 1) {
+            if (off == n) return -1;
+            ++off;
+        }
     }
 
     return format && *pcm && *size % 4 == 0 ? 0 : -1;
@@ -69,6 +112,7 @@ static int32_t mono(const unsigned char *pcm, uint64_t frame)
 {
     const unsigned char *p = pcm + frame * 4;
     int32_t l = u16(p), r = u16(p + 2);
+
     if (l >= 32768) l -= 65536;
     if (r >= 32768) r -= 65536;
     return (l + r) / 2;
@@ -81,16 +125,17 @@ static int16_t sample_at(const unsigned char *pcm, uint64_t frames,
     uint64_t frame = pos / OUT_RATE;
     uint32_t frac = pos % OUT_RATE;
     uint64_t next = frame + 1 < frames ? frame + 1 : frame;
+    int32_t first = mono(pcm, frame);
+    int32_t second = mono(pcm, next);
 
-    return mono(pcm, frame) +
-           (int64_t)(mono(pcm, next) - mono(pcm, frame)) *
-           frac / OUT_RATE;
+    return first + (int64_t)(second - first) * frac / OUT_RATE;
 }
 
 static int wait_until(const struct timespec *deadline)
 {
     for (;;) {
         struct timespec now, rem;
+
         if (clock_gettime(CLOCK_MONOTONIC, &now) < 0)
             return -1;
 
@@ -100,6 +145,7 @@ static int wait_until(const struct timespec *deadline)
             --rem.tv_sec;
             rem.tv_nsec += 1000000000L;
         }
+
         if (rem.tv_sec < 0 || (!rem.tv_sec && !rem.tv_nsec))
             return 0;
         if (!nanosleep(&rem, NULL))
@@ -135,6 +181,7 @@ static void *receive_audio(void *unused)
             atomic_store(&failed, 1);
             break;
         }
+
         if (n == PACKET_SIZE && unseal(key, packet, (int)n, audio) == 0 &&
             fwrite(audio, 1, sizeof audio, received) != sizeof audio) {
             perror("write openbsd-audio.raw");
@@ -143,13 +190,16 @@ static void *receive_audio(void *unused)
         }
         if (atomic_load(&done)) break;
     }
+
     return NULL;
 }
 
 int main(int argc, char **argv)
 {
-    struct sockaddr_in server = { .sin_family = AF_INET,
-                                  .sin_port = htons(49321) };
+    struct sockaddr_in server = {
+        .sin_family = AF_INET,
+        .sin_port = htons(49321)
+    };
     unsigned char *wav = NULL;
     const unsigned char *pcm = NULL;
     size_t pcm_size = 0;
@@ -216,7 +266,8 @@ int main(int argc, char **argv)
     started = 1;
 
     for (uint64_t out_frame = 0; out_frame < outputs;) {
-        unsigned char audio[BLOCK_SIZE] = {0}, packet[PACKET_SIZE];
+        unsigned char audio[BLOCK_SIZE] = {0};
+        unsigned char packet[PACKET_SIZE];
 
         for (int i = 0; i < BLOCK_SIZE / 2 && out_frame < outputs; ++i) {
             uint16_t s = (uint16_t)sample_at(pcm, frames, out_frame++);
@@ -224,9 +275,12 @@ int main(int argc, char **argv)
             audio[2 * i + 1] = s >> 8;
         }
 
-        if (wait_until(&deadline) < 0) { perror("pacing"); goto out; }
-        if (seal(key + 64, audio, packet) ||
-            send(fd, packet, sizeof packet, 0) != sizeof packet) {
+        if (wait_until(&deadline) < 0) {
+            perror("pacing");
+            goto out;
+        }
+        if (seal(key + 64, audio, packet) != 0 ||
+            send(fd, packet, sizeof packet, 0) != (ssize_t)sizeof packet) {
             perror("send");
             goto out;
         }
