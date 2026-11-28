@@ -1,6 +1,5 @@
 #include <arpa/inet.h>
 #include <errno.h>
-#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -10,6 +9,9 @@
 #include <CommonCrypto/CommonCryptor.h>
 #include <CommonCrypto/CommonHMAC.h>
 #include "crypt.h"
+
+#define PREBUFFER_BLOCKS 20
+#define PACKET_INTERVAL_NS 10000000L
 
 static int crypt_aes(int encrypt, const unsigned char *key,
                      const unsigned char *iv, const unsigned char *input,
@@ -48,6 +50,41 @@ static int make_mac(const unsigned char *key, const unsigned char *packet,
     return 0;
 }
 
+static void advance_deadline(struct timespec *deadline)
+{
+    deadline->tv_nsec += PACKET_INTERVAL_NS;
+    if (deadline->tv_nsec >= 1000000000L) {
+        ++deadline->tv_sec;
+        deadline->tv_nsec -= 1000000000L;
+    }
+}
+
+static int wait_until(const struct timespec *deadline)
+{
+    for (;;) {
+        struct timespec now, remaining;
+
+        if (clock_gettime(CLOCK_MONOTONIC, &now) < 0)
+            return -1;
+
+        remaining.tv_sec = deadline->tv_sec - now.tv_sec;
+        remaining.tv_nsec = deadline->tv_nsec - now.tv_nsec;
+        if (remaining.tv_nsec < 0) {
+            --remaining.tv_sec;
+            remaining.tv_nsec += 1000000000L;
+        }
+
+        if (remaining.tv_sec < 0 ||
+            (remaining.tv_sec == 0 && remaining.tv_nsec == 0))
+            return 0;
+
+        if (nanosleep(&remaining, NULL) == 0)
+            return 0;
+        if (errno != EINTR)
+            return -1;
+    }
+}
+
 int main(int argc, char **argv)
 {
     struct sockaddr_in server = {
@@ -57,6 +94,8 @@ int main(int argc, char **argv)
     FILE *pcm = NULL;
     int socket_fd = -1;
     int result = 1;
+    unsigned long blocks_sent = 0;
+    struct timespec next_send;
 
     if (argc != 2 || inet_pton(AF_INET, argv[1], &server.sin_addr) != 1) {
         fprintf(stderr, "usage: %s SERVER_IP\n", argv[0]);
@@ -98,6 +137,12 @@ int main(int argc, char **argv)
         if (bytes < sizeof audio)
             memset(audio + bytes, 0, sizeof audio - bytes);
 
+        if (blocks_sent >= PREBUFFER_BLOCKS &&
+            wait_until(&next_send) < 0) {
+            perror("packet pacing");
+            goto done;
+        }
+
         if (seal(key + 64, audio, packet) != 0) {
             fprintf(stderr, "seal failed\n");
             goto done;
@@ -108,8 +153,16 @@ int main(int argc, char **argv)
             goto done;
         }
 
-        struct timespec delay = { .tv_nsec = 10000000 };
-        while (nanosleep(&delay, &delay) < 0 && errno == EINTR) {}
+        ++blocks_sent;
+        if (blocks_sent == PREBUFFER_BLOCKS) {
+            if (clock_gettime(CLOCK_MONOTONIC, &next_send) < 0) {
+                perror("clock_gettime");
+                goto done;
+            }
+            advance_deadline(&next_send);
+        } else if (blocks_sent > PREBUFFER_BLOCKS) {
+            advance_deadline(&next_send);
+        }
 
         if (bytes < sizeof audio)
             break;
