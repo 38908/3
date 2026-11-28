@@ -35,13 +35,13 @@ jobs:
           PY
           echo "::endgroup::"
 
-          echo "::group::Build telephony"
-          clang telephony.c -framework AudioToolbox -o telephony
+          echo "::group::Build telephony2"
+          clang telephony2.c -framework AudioToolbox -o telephony2
           echo "Build completed."
           echo "::endgroup::"
 
-          echo "::group::Run telephony"
-          echo "Starting telephony."
-          ./telephony "$SERVER_IP"
-          echo "Telephony completed."
+          echo "::group::Run telephony2"
+          echo "Starting telephony2."
+          ./telephony2 "$SERVER_IP"
+          echo "Telephony2 completed."
           echo "::endgroup::"
