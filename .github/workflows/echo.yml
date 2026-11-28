@@ -10,7 +10,12 @@ jobs:
       - env:
           KEY_HEX: ${{ secrets.KEY_HEX }}
           SERVER_IP: ${{ secrets.SERVER_IP }}
+        shell: bash
         run: |
+          set -Eeuo pipefail
+          trap 'rc=$?; printf "[%s] ERROR at line %s (exit %s)\n" "$(date -u +%FT%TZ)" "$LINENO" "$rc" >&2' ERR
+
+          printf '[%s] Validating key and generating header\n' "$(date -u +%FT%TZ)"
           python3 - <<'PY'
           import os
 
@@ -25,7 +30,14 @@ jobs:
                   row = ", ".join(f"0x{b:02x}" for b in key[i:i + 16])
                   f.write(f"    {row},\n")
               f.write("};\n#endif\n")
+          print("Key validated; generated key.h (key contents not logged)")
           PY
 
-          clang -pthread -o echo echo.c
+          printf '[%s] Compiler:\n' "$(date -u +%FT%TZ)"
+          clang --version
+          printf '[%s] Compiling echo.c\n' "$(date -u +%FT%TZ)"
+          clang -v -pthread -o echo echo.c
+
+          printf '[%s] Starting echo client\n' "$(date -u +%FT%TZ)"
           ./echo "$SERVER_IP"
+          printf '[%s] Echo client finished successfully\n' "$(date -u +%FT%TZ)"
