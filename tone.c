@@ -1,7 +1,9 @@
 #include <arpa/inet.h>
+#include <errno.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <string.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
@@ -52,51 +54,73 @@ int main(int argc, char **argv)
         .sin_family = AF_INET,
         .sin_port = htons(49321)
     };
+    FILE *pcm = NULL;
+    int socket_fd = -1;
+    int result = 1;
 
     if (argc != 2 || inet_pton(AF_INET, argv[1], &server.sin_addr) != 1) {
         fprintf(stderr, "usage: %s SERVER_IP\n", argv[0]);
         return 2;
     }
 
-    int socket_fd = socket(AF_INET, SOCK_DGRAM, 0);
-    if (socket_fd < 0) {
-        perror("socket");
-        return 1;
-    }
-    if (connect(socket_fd, (struct sockaddr *)&server, sizeof server) < 0) {
-        perror("connect");
-        close(socket_fd);
-        return 1;
+    pcm = fopen("audio.raw", "rb");
+    if (!pcm) {
+        perror("audio.raw");
+        goto done;
     }
 
-    for (int block = 0; block < 500; ++block) {
-        unsigned char audio[BLOCK_SIZE], packet[PACKET_SIZE];
+    socket_fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (socket_fd < 0 || connect(socket_fd, (struct sockaddr *)&server,
+                                 sizeof server) < 0) {
+        perror("socket/connect");
+        goto done;
+    }
 
-        for (int i = 0; i < BLOCK_SIZE / 2; ++i) {
-            long sample_index = (long)block * (BLOCK_SIZE / 2) + i;
-            double phase = 2.0 * 3.141592653589793 * 440.0 *
-                           sample_index / 48000.0;
-            uint16_t sample = (uint16_t)(int16_t)(12000.0 * sin(phase));
+    struct timespec now;
+    if (clock_gettime(CLOCK_REALTIME, &now) < 0) {
+        perror("clock_gettime");
+        goto done;
+    }
+    transmit_sequence =
+        (uint64_t)now.tv_sec * 1000000000ULL + (uint64_t)now.tv_nsec;
 
-            audio[2 * i] = (unsigned char)sample;
-            audio[2 * i + 1] = (unsigned char)(sample >> 8);
+    for (;;) {
+        unsigned char audio[BLOCK_SIZE] = {0};
+        unsigned char packet[PACKET_SIZE];
+        size_t bytes = fread(audio, 1, sizeof audio, pcm);
+
+        if (ferror(pcm)) {
+            fprintf(stderr, "read audio.raw failed\n");
+            goto done;
         }
+        if (bytes == 0)
+            break;
+        if (bytes < sizeof audio)
+            memset(audio + bytes, 0, sizeof audio - bytes);
 
         if (seal(key + 64, audio, packet) != 0) {
             fprintf(stderr, "seal failed\n");
-            close(socket_fd);
-            return 1;
+            goto done;
         }
-        if (send(socket_fd, packet, sizeof packet, 0) != sizeof packet) {
+        if (send(socket_fd, packet, sizeof packet, 0) !=
+            (ssize_t)sizeof packet) {
             perror("send");
-            close(socket_fd);
-            return 1;
+            goto done;
         }
 
-        struct timespec interval = { .tv_nsec = 10000000 };
-        nanosleep(&interval, NULL);
+        struct timespec delay = { .tv_nsec = 10000000 };
+        while (nanosleep(&delay, &delay) < 0 && errno == EINTR) {}
+
+        if (bytes < sizeof audio)
+            break;
     }
 
-    close(socket_fd);
-    return 0;
+    result = 0;
+
+done:
+    if (pcm)
+        fclose(pcm);
+    if (socket_fd >= 0)
+        close(socket_fd);
+    return result;
 }
