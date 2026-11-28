@@ -3,9 +3,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
-#include <stdint.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <time.h>
@@ -19,7 +17,7 @@
 #define CHANNELS 2
 #define INTERVAL_NS 10000000L
 
-static int fd = -1;
+static int fd;
 static FILE *received;
 static atomic_int done, failed;
 
@@ -27,27 +25,21 @@ static int crypt_aes(int encrypt, const unsigned char *key,
                      const unsigned char *iv, const unsigned char *input,
                      unsigned char *output)
 {
-    CCCryptorRef context = NULL;
+    CCCryptorRef ctx = NULL;
     unsigned char extra[16];
     size_t written = 0, final = 0;
 
-    CCCryptorStatus status = CCCryptorCreateWithMode(
+    CCCryptorStatus s = CCCryptorCreateWithMode(
         encrypt ? kCCEncrypt : kCCDecrypt, kCCModeCTR, kCCAlgorithmAES,
-        ccNoPadding, iv, key, 32, NULL, 0, 0, kCCModeOptionCTR_BE, &context);
+        ccNoPadding, iv, key, 32, NULL, 0, 0, kCCModeOptionCTR_BE, &ctx);
 
-    if (status != kCCSuccess) {
-        if (context) CCCryptorRelease(context);
-        return -1;
-    }
+    if (s == kCCSuccess)
+        s = CCCryptorUpdate(ctx, input, BLOCK_SIZE, output, BLOCK_SIZE, &written);
+    if (s == kCCSuccess)
+        s = CCCryptorFinal(ctx, extra, sizeof extra, &final);
 
-    status = CCCryptorUpdate(context, input, BLOCK_SIZE, output,
-                             BLOCK_SIZE, &written);
-    if (status == kCCSuccess)
-        status = CCCryptorFinal(context, extra, sizeof extra, &final);
-
-    CCCryptorRelease(context);
-    return status == kCCSuccess && written == BLOCK_SIZE && final == 0
-           ? 0 : -1;
+    if (ctx) CCCryptorRelease(ctx);
+    return s == kCCSuccess && written == BLOCK_SIZE && final == 0 ? 0 : -1;
 }
 
 static int make_mac(const unsigned char *key, const unsigned char *packet,
@@ -75,6 +67,9 @@ static int wav_data(const unsigned char *w, size_t n,
     size_t off = 12;
     int format = 0;
 
+    *pcm = NULL;
+    *size = 0;
+
     if (n < 12 || memcmp(w, "RIFF", 4) || memcmp(w + 8, "WAVE", 4))
         return -1;
 
@@ -83,8 +78,7 @@ static int wav_data(const unsigned char *w, size_t n,
         size_t len = u32(chunk + 4);
         off += 8;
 
-        if (len > n - off)
-            return -1;
+        if (len > n - off) return -1;
 
         if (!memcmp(chunk, "fmt ", 4) && len >= 16)
             format = u16(w + off) == 1 &&
@@ -125,10 +119,9 @@ static int16_t sample_at(const unsigned char *pcm, uint64_t frames,
     uint64_t frame = pos / OUT_RATE;
     uint32_t frac = pos % OUT_RATE;
     uint64_t next = frame + 1 < frames ? frame + 1 : frame;
-    int32_t first = mono(pcm, frame);
-    int32_t second = mono(pcm, next);
 
-    return first + (int64_t)(second - first) * frac / OUT_RATE;
+    return mono(pcm, frame) +
+           (int64_t)(mono(pcm, next) - mono(pcm, frame)) * frac / OUT_RATE;
 }
 
 static int wait_until(const struct timespec *deadline)
@@ -136,36 +129,31 @@ static int wait_until(const struct timespec *deadline)
     for (;;) {
         struct timespec now, rem;
 
-        if (clock_gettime(CLOCK_MONOTONIC, &now) < 0)
-            return -1;
-
+        if (clock_gettime(CLOCK_MONOTONIC, &now)) return -1;
         rem.tv_sec = deadline->tv_sec - now.tv_sec;
         rem.tv_nsec = deadline->tv_nsec - now.tv_nsec;
+
         if (rem.tv_nsec < 0) {
             --rem.tv_sec;
             rem.tv_nsec += 1000000000L;
         }
-
-        if (rem.tv_sec < 0 || (!rem.tv_sec && !rem.tv_nsec))
-            return 0;
-        if (!nanosleep(&rem, NULL))
-            return 0;
-        if (errno != EINTR)
-            return -1;
+        if (rem.tv_sec < 0 || (!rem.tv_sec && !rem.tv_nsec)) return 0;
+        if (!nanosleep(&rem, NULL)) return 0;
+        if (errno != EINTR) return -1;
     }
 }
 
 static void *receive_audio(void *unused)
 {
-    struct pollfd p = { .fd = fd, .events = POLLIN };
+    struct pollfd p = { fd, POLLIN, 0 };
     unsigned char packet[PACKET_SIZE + 1], audio[BLOCK_SIZE];
     (void)unused;
 
     for (;;) {
         int ready = poll(&p, 1, 100);
+
         if (ready < 0) {
             if (errno == EINTR) continue;
-            perror("poll");
             atomic_store(&failed, 1);
             break;
         }
@@ -177,14 +165,12 @@ static void *receive_audio(void *unused)
         ssize_t n = recv(fd, packet, sizeof packet, 0);
         if (n < 0) {
             if (errno == EINTR) continue;
-            perror("recv");
             atomic_store(&failed, 1);
             break;
         }
 
-        if (n == PACKET_SIZE && unseal(key, packet, (int)n, audio) == 0 &&
+        if (n == PACKET_SIZE && !unseal(key, packet, (int)n, audio) &&
             fwrite(audio, 1, sizeof audio, received) != sizeof audio) {
-            perror("write openbsd-audio.raw");
             atomic_store(&failed, 1);
             break;
         }
@@ -196,13 +182,11 @@ static void *receive_audio(void *unused)
 
 int main(int argc, char **argv)
 {
-    struct sockaddr_in server = {
-        .sin_family = AF_INET,
-        .sin_port = htons(49321)
-    };
+    struct sockaddr_in server = { .sin_family = AF_INET,
+                                  .sin_port = htons(49321) };
     unsigned char *wav = NULL;
-    const unsigned char *pcm = NULL;
-    size_t pcm_size = 0;
+    const unsigned char *pcm;
+    size_t pcm_size;
     FILE *input = NULL;
     pthread_t thread;
     struct timespec deadline;
@@ -214,49 +198,35 @@ int main(int argc, char **argv)
     }
 
     input = fopen("anthem.wav", "rb");
-    if (!input) { perror("anthem.wav"); goto out; }
-    if (fseek(input, 0, SEEK_END)) { perror("seek"); goto out; }
+    if (!input || fseek(input, 0, SEEK_END)) goto out;
 
     long length = ftell(input);
-    if (length <= 0 || fseek(input, 0, SEEK_SET)) {
-        perror("read anthem.wav");
-        goto out;
-    }
+    if (length <= 0 || fseek(input, 0, SEEK_SET)) goto out;
 
     wav = malloc((size_t)length);
-    if (!wav) { perror("malloc"); goto out; }
-    if (fread(wav, 1, (size_t)length, input) != (size_t)length) {
-        fprintf(stderr, "read anthem.wav failed\n");
+    if (!wav || fread(wav, 1, (size_t)length, input) != (size_t)length)
         goto out;
-    }
     fclose(input);
     input = NULL;
 
-    if (wav_data(wav, (size_t)length, &pcm, &pcm_size) < 0) {
-        fprintf(stderr, "unsupported WAV format\n");
-        goto out;
-    }
+    if (wav_data(wav, (size_t)length, &pcm, &pcm_size)) goto out;
 
     uint64_t frames = pcm_size / 4;
     uint64_t outputs = frames * OUT_RATE / IN_RATE;
-    if (!frames) { fprintf(stderr, "WAV contains no audio\n"); goto out; }
+    if (!frames) goto out;
 
     fd = socket(AF_INET, SOCK_DGRAM, 0);
-    if (fd < 0 || connect(fd, (struct sockaddr *)&server, sizeof server) < 0) {
-        perror("socket/connect");
+    if (fd < 0 || connect(fd, (struct sockaddr *)&server, sizeof server))
         goto out;
-    }
 
     struct timespec now;
-    if (clock_gettime(CLOCK_REALTIME, &now) < 0 ||
-        clock_gettime(CLOCK_MONOTONIC, &deadline) < 0) {
-        perror("clock_gettime");
+    if (clock_gettime(CLOCK_REALTIME, &now) ||
+        clock_gettime(CLOCK_MONOTONIC, &deadline))
         goto out;
-    }
     transmit_sequence = (uint64_t)now.tv_sec * 1000000000ULL + now.tv_nsec;
 
     received = fopen("openbsd-audio.raw", "wb");
-    if (!received) { perror("openbsd-audio.raw"); goto out; }
+    if (!received) goto out;
 
     int err = pthread_create(&thread, NULL, receive_audio, NULL);
     if (err) {
@@ -265,25 +235,20 @@ int main(int argc, char **argv)
     }
     started = 1;
 
-    for (uint64_t out_frame = 0; out_frame < outputs;) {
+    for (uint64_t frame = 0; frame < outputs;) {
         unsigned char audio[BLOCK_SIZE] = {0};
         unsigned char packet[PACKET_SIZE];
 
-        for (int i = 0; i < BLOCK_SIZE / 2 && out_frame < outputs; ++i) {
-            uint16_t s = (uint16_t)sample_at(pcm, frames, out_frame++);
+        for (int i = 0; i < BLOCK_SIZE / 2 && frame < outputs; ++i) {
+            uint16_t s = (uint16_t)sample_at(pcm, frames, frame++);
             audio[2 * i] = s;
             audio[2 * i + 1] = s >> 8;
         }
 
-        if (wait_until(&deadline) < 0) {
-            perror("pacing");
+        if (wait_until(&deadline) ||
+            seal(key + 64, audio, packet) ||
+            send(fd, packet, sizeof packet, 0) != sizeof packet)
             goto out;
-        }
-        if (seal(key + 64, audio, packet) != 0 ||
-            send(fd, packet, sizeof packet, 0) != (ssize_t)sizeof packet) {
-            perror("send");
-            goto out;
-        }
 
         deadline.tv_nsec += INTERVAL_NS;
         if (deadline.tv_nsec >= 1000000000L) {
