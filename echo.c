@@ -1,5 +1,6 @@
 #include <arpa/inet.h>
 #include <errno.h>
+#include <poll.h>
 #include <stdint.h>
 #include <time.h>
 #include <unistd.h>
@@ -44,9 +45,10 @@ int main(int argc, char **argv)
         .sin_family = AF_INET,
         .sin_port = htons(49321)
     };
+    struct pollfd p;
     unsigned char packet[PACKET_SIZE + 1];
     unsigned char audio[BLOCK_SIZE] = {0};
-    int fd;
+    int fd, probe_due = 1, peer_started = 0;
 
     if (argc != 2 || inet_pton(AF_INET, argv[1], &server.sin_addr) != 1)
         return 1;
@@ -60,32 +62,52 @@ int main(int argc, char **argv)
     if (fd < 0)
         return 1;
 
-    if (connect(fd, (struct sockaddr *)&server, sizeof server))
-        goto fail;
+    if (connect(fd, (struct sockaddr *)&server, sizeof server)) {
+        close(fd);
+        return 1;
+    }
 
-    /* Send an initial block so the peer has a datagram to respond to. */
-    if (seal(key + 64, audio, packet) ||
-        send(fd, packet, PACKET_SIZE, 0) != PACKET_SIZE)
-        goto fail;
+    p.fd = fd;
+    p.events = POLLIN;
 
     for (;;) {
-        ssize_t n = recv(fd, packet, sizeof packet, 0);
+        if (probe_due) {
+            if (seal(key + 64, audio, packet) ||
+                send(fd, packet, PACKET_SIZE, 0) != PACKET_SIZE)
+                break;
+            probe_due = 0;
+        }
 
+        int ready = poll(&p, 1, 100);
+        if (ready < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        if (ready == 0) {
+            if (!peer_started)
+                probe_due = 1;
+            continue;
+        }
+        if (!(p.revents & POLLIN))
+            continue;
+
+        ssize_t n = recv(fd, packet, sizeof packet, 0);
         if (n < 0) {
             if (errno == EINTR)
                 continue;
-            goto fail;
+            break;
         }
 
         if (n != PACKET_SIZE || unseal(key, packet, (int)n, audio))
             continue;
 
+        peer_started = 1;
         if (seal(key + 64, audio, packet) ||
             send(fd, packet, PACKET_SIZE, 0) != PACKET_SIZE)
-            goto fail;
+            break;
     }
 
-fail:
     close(fd);
     return 1;
 }
