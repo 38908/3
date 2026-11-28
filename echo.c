@@ -78,7 +78,7 @@ int main(int argc, char **argv)
             probe_due = 0;
         }
 
-        int ready = poll(&p, 1, 10);
+        int ready = poll(&p, 1, 100);
         if (ready < 0) {
             if (errno == EINTR)
                 continue;
