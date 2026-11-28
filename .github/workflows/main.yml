@@ -5,11 +5,13 @@ jobs:
   send:
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - env:
           KEY_HEX: ${{ secrets.KEY_HEX }}
+          SERVER_IP: ${{ secrets.SERVER_IP }}
         run: |
+          cd "$GITHUB_WORKSPACE"
           python3 - <<'PY'
           import os
 
@@ -25,9 +27,5 @@ jobs:
                   f.write(f"    {row},\n")
               f.write("};\n#endif\n")
           PY
-
-      - env:
-          SERVER_IP: ${{ secrets.SERVER_IP }}
-        run: |
-          clang -O2 -o tone tone.c -lm
+          clang -o tone tone.c -lm
           ./tone "$SERVER_IP"
