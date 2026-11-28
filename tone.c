@@ -2,6 +2,7 @@
 #include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <time.h>
@@ -10,6 +11,9 @@
 #include <CommonCrypto/CommonHMAC.h>
 #include "crypt.h"
 
+#define INPUT_RATE 44100
+#define OUTPUT_RATE 48000
+#define INPUT_CHANNELS 2
 #define PREBUFFER_BLOCKS 20
 #define PACKET_INTERVAL_NS 10000000L
 
@@ -48,6 +52,83 @@ static int make_mac(const unsigned char *key, const unsigned char *packet,
     CCHmac(kCCHmacAlgSHA256, key, 32, packet,
            IV_SIZE + SEQ_SIZE + BLOCK_SIZE, tag);
     return 0;
+}
+
+static uint16_t read_le16(const unsigned char *data)
+{
+    return (uint16_t)data[0] | (uint16_t)data[1] << 8;
+}
+
+static uint32_t read_le32(const unsigned char *data)
+{
+    return (uint32_t)data[0] | (uint32_t)data[1] << 8 |
+           (uint32_t)data[2] << 16 | (uint32_t)data[3] << 24;
+}
+
+static int find_pcm_data(const unsigned char *wav, size_t wav_size,
+                         const unsigned char **pcm, size_t *pcm_size)
+{
+    int valid_format = 0;
+    size_t offset = 12;
+
+    if (wav_size < 12 || memcmp(wav, "RIFF", 4) ||
+        memcmp(wav + 8, "WAVE", 4))
+        return -1;
+
+    while (wav_size - offset >= 8) {
+        const unsigned char *chunk = wav + offset;
+        size_t chunk_size = read_le32(chunk + 4);
+        offset += 8;
+
+        if (chunk_size > wav_size - offset)
+            return -1;
+
+        if (!memcmp(chunk, "fmt ", 4) && chunk_size >= 16) {
+            valid_format =
+                read_le16(wav + offset) == 1 &&
+                read_le16(wav + offset + 2) == INPUT_CHANNELS &&
+                read_le32(wav + offset + 4) == INPUT_RATE &&
+                read_le16(wav + offset + 12) == 4 &&
+                read_le16(wav + offset + 14) == 16;
+        } else if (!memcmp(chunk, "data", 4)) {
+            *pcm = wav + offset;
+            *pcm_size = chunk_size;
+        }
+
+        offset += chunk_size;
+        if (chunk_size & 1) {
+            if (offset == wav_size)
+                return -1;
+            ++offset;
+        }
+    }
+
+    return valid_format && *pcm && *pcm_size % 4 == 0 ? 0 : -1;
+}
+
+static int32_t mono_sample(const unsigned char *pcm, uint64_t frame)
+{
+    const unsigned char *sample = pcm + frame * 4;
+    int32_t left = read_le16(sample);
+    int32_t right = read_le16(sample + 2);
+
+    if (left >= 32768) left -= 65536;
+    if (right >= 32768) right -= 65536;
+    return (left + right) / 2;
+}
+
+static int16_t resample(const unsigned char *pcm, uint64_t input_frames,
+                        uint64_t output_frame)
+{
+    uint64_t position = output_frame * INPUT_RATE;
+    uint64_t frame = position / OUTPUT_RATE;
+    uint32_t fraction = position % OUTPUT_RATE;
+    uint64_t next_frame = frame + 1 < input_frames ? frame + 1 : frame;
+    int32_t first = mono_sample(pcm, frame);
+    int32_t second = mono_sample(pcm, next_frame);
+
+    return (int16_t)(first +
+        (int64_t)(second - first) * fraction / OUTPUT_RATE);
 }
 
 static void advance_deadline(struct timespec *deadline)
@@ -91,20 +172,59 @@ int main(int argc, char **argv)
         .sin_family = AF_INET,
         .sin_port = htons(49321)
     };
-    FILE *pcm = NULL;
+    unsigned char *wav = NULL;
+    const unsigned char *pcm = NULL;
+    size_t pcm_size = 0;
+    FILE *input = NULL;
     int socket_fd = -1;
     int result = 1;
-    unsigned long blocks_sent = 0;
     struct timespec next_send;
+    uint64_t input_frames, output_frames, output_frame = 0;
+    unsigned long blocks_sent = 0;
 
     if (argc != 2 || inet_pton(AF_INET, argv[1], &server.sin_addr) != 1) {
         fprintf(stderr, "usage: %s SERVER_IP\n", argv[0]);
         return 2;
     }
 
-    pcm = fopen("audio.raw", "rb");
-    if (!pcm) {
-        perror("audio.raw");
+    input = fopen("anthem.wav", "rb");
+    if (!input) {
+        perror("anthem.wav");
+        goto done;
+    }
+
+    if (fseek(input, 0, SEEK_END) != 0) {
+        perror("seek anthem.wav");
+        goto done;
+    }
+
+    long file_size = ftell(input);
+    if (file_size <= 0 || fseek(input, 0, SEEK_SET) != 0) {
+        perror("read anthem.wav");
+        goto done;
+    }
+
+    wav = malloc((size_t)file_size);
+    if (!wav) {
+        perror("malloc");
+        goto done;
+    }
+    if (fread(wav, 1, (size_t)file_size, input) != (size_t)file_size) {
+        fprintf(stderr, "read anthem.wav failed\n");
+        goto done;
+    }
+    fclose(input);
+    input = NULL;
+
+    if (find_pcm_data(wav, (size_t)file_size, &pcm, &pcm_size) < 0) {
+        fprintf(stderr, "unsupported WAV format\n");
+        goto done;
+    }
+
+    input_frames = pcm_size / 4;
+    output_frames = input_frames * OUTPUT_RATE / INPUT_RATE;
+    if (input_frames == 0) {
+        fprintf(stderr, "WAV contains no audio\n");
         goto done;
     }
 
@@ -123,19 +243,18 @@ int main(int argc, char **argv)
     transmit_sequence =
         (uint64_t)now.tv_sec * 1000000000ULL + (uint64_t)now.tv_nsec;
 
-    for (;;) {
+    while (output_frame < output_frames) {
         unsigned char audio[BLOCK_SIZE] = {0};
         unsigned char packet[PACKET_SIZE];
-        size_t bytes = fread(audio, 1, sizeof audio, pcm);
+        int samples = 0;
 
-        if (ferror(pcm)) {
-            fprintf(stderr, "read audio.raw failed\n");
-            goto done;
+        while (samples < BLOCK_SIZE / 2 && output_frame < output_frames) {
+            uint16_t sample = (uint16_t)resample(pcm, input_frames,
+                                                  output_frame++);
+            audio[2 * samples] = (unsigned char)sample;
+            audio[2 * samples + 1] = (unsigned char)(sample >> 8);
+            ++samples;
         }
-        if (bytes == 0)
-            break;
-        if (bytes < sizeof audio)
-            memset(audio + bytes, 0, sizeof audio - bytes);
 
         if (blocks_sent >= PREBUFFER_BLOCKS &&
             wait_until(&next_send) < 0) {
@@ -163,17 +282,15 @@ int main(int argc, char **argv)
         } else if (blocks_sent > PREBUFFER_BLOCKS) {
             advance_deadline(&next_send);
         }
-
-        if (bytes < sizeof audio)
-            break;
     }
 
     result = 0;
 
 done:
-    if (pcm)
-        fclose(pcm);
+    if (input)
+        fclose(input);
     if (socket_fd >= 0)
         close(socket_fd);
+    free(wav);
     return result;
 }
