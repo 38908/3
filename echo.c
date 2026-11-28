@@ -45,14 +45,13 @@ int main(int argc, char **argv)
         .sin_port = htons(49321)
     };
     unsigned char packet[PACKET_SIZE + 1];
-    unsigned char audio[BLOCK_SIZE];
-    unsigned char reply[PACKET_SIZE];
-    struct timespec now;
+    unsigned char audio[BLOCK_SIZE] = {0};
     int fd;
 
     if (argc != 2 || inet_pton(AF_INET, argv[1], &server.sin_addr) != 1)
         return 1;
 
+    struct timespec now;
     if (clock_gettime(CLOCK_REALTIME, &now))
         return 1;
     transmit_sequence = (uint64_t)now.tv_sec * 1000000000ULL + now.tv_nsec;
@@ -61,10 +60,13 @@ int main(int argc, char **argv)
     if (fd < 0)
         return 1;
 
-    if (connect(fd, (struct sockaddr *)&server, sizeof server)) {
-        close(fd);
-        return 1;
-    }
+    if (connect(fd, (struct sockaddr *)&server, sizeof server))
+        goto fail;
+
+    /* Send an initial block so the peer has a datagram to respond to. */
+    if (seal(key + 64, audio, packet) ||
+        send(fd, packet, PACKET_SIZE, 0) != PACKET_SIZE)
+        goto fail;
 
     for (;;) {
         ssize_t n = recv(fd, packet, sizeof packet, 0);
@@ -72,17 +74,18 @@ int main(int argc, char **argv)
         if (n < 0) {
             if (errno == EINTR)
                 continue;
-            break;
+            goto fail;
         }
 
         if (n != PACKET_SIZE || unseal(key, packet, (int)n, audio))
             continue;
 
-        if (seal(key + 64, audio, reply) ||
-            send(fd, reply, sizeof reply, 0) != (ssize_t)sizeof reply)
-            break;
+        if (seal(key + 64, audio, packet) ||
+            send(fd, packet, PACKET_SIZE, 0) != PACKET_SIZE)
+            goto fail;
     }
 
+fail:
     close(fd);
     return 1;
 }
