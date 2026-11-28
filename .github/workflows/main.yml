@@ -1,10 +1,18 @@
-on: workflow_dispatch
+on:
+  workflow_dispatch:
 
 jobs:
   build:
     runs-on: macos-latest
     steps:
       - run: |
+          set -euxo pipefail
+
+          sw_vers
+          uname -a
+          clang --version
+          python3 --version
+
           python3 - <<'PY'
           from secrets import token_bytes
 
@@ -252,7 +260,36 @@ jobs:
           }
           EOF
 
-          clang -std=c11 -Wall -Wextra mac_client.c \
+          wc -c key.h crypt.h mac_client.c
+
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          text = Path("key.h").read_text()
+          count = len(re.findall(r"0x[0-9a-fA-F]{2}", text))
+          print(f"key.h byte literals: {count}")
+          assert count == 128, f"expected 128 byte literals, found {count}"
+          PY
+
+          clang -v -g -O0 -Wall -Wextra mac_client.c \
             -framework AudioToolbox \
             -framework CoreFoundation \
             -o mac-client
+
+          test -s mac-client
+          test -x mac-client
+          file mac-client
+          otool -L mac-client
+          shasum -a 256 mac-client
+
+          if ./mac-client > smoke.log 2>&1; then
+            status=0
+          else
+            status=$?
+          fi
+          cat smoke.log
+          echo "No-argument smoke-test exit status: $status"
+          test "$status" -eq 2
+
+          echo "Build and smoke test passed."
