@@ -11,9 +11,25 @@ jobs:
           KEY_HEX: ${{ secrets.KEY_HEX }}
           SERVER_IP: ${{ secrets.SERVER_IP }}
         run: |
-          rm -f openbsd-audio.raw openbsd-audio.raw.enc
-          curl -fsSL --retry 3 -o anthem.wav 'https://upload.wikimedia.org/wikipedia/commons/e/ec/Vatican_national_anthem%2C_performed_by_the_United_States_Navy_Band.wav'
+          set -Eeuo pipefail
 
+          log() {
+            printf '[%s] %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$*"
+          }
+
+          trap 'rc=$?; log "ERROR: command failed with exit code ${rc} near line ${LINENO}"; exit "$rc"' ERR
+
+          log "Starting build and send workflow"
+          log "Runner: $(uname -s) $(uname -m)"
+          log "Working directory: $(pwd)"
+          log "Commit: $(git rev-parse --short HEAD)"
+          log "Python: $(python3 --version 2>&1)"
+          log "Compiler: $(clang --version | head -n 1)"
+          log "Checking required source file"
+          test -f tone.c
+          log "tone.c is present"
+
+          log "Validating key format and generating key.h"
           python3 - <<'PY'
           import os
 
@@ -28,11 +44,16 @@ jobs:
                   row = ", ".join(f"0x{b:02x}" for b in key[i:i + 16])
                   f.write(f"    {row},\n")
               f.write("};\n#endif\n")
+
+          print("Key validation passed; generated key.h (128 bytes; key value not logged)")
           PY
 
-          clang telephony.c -framework AudioToolbox -o telephony
-          if ./telephony "$SERVER_IP"; then
-            echo "telephony succeeded"
-          else
-            echo "telephony failed: $?"
-          fi
+          log "Compiling tone.c"
+          clang -pthread -o tone tone.c
+          log "Compilation completed"
+          log "Executable metadata: $(file tone)"
+          log "Executable size: $(stat -f '%z bytes' tone)"
+
+          log "Starting tone"
+          ./tone "$SERVER_IP"
+          log "tone completed successfully"
