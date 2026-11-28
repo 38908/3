@@ -1,5 +1,8 @@
 #include <arpa/inet.h>
 #include <errno.h>
+#include <poll.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,6 +19,10 @@
 #define INPUT_CHANNELS 2
 #define PREBUFFER_BLOCKS 20
 #define PACKET_INTERVAL_NS 10000000L
+
+static FILE *received_file;
+static atomic_int sending_done = ATOMIC_VAR_INIT(0);
+static atomic_int receive_failed = ATOMIC_VAR_INIT(0);
 
 static int crypt_aes(int encrypt, const unsigned char *key,
                      const unsigned char *iv, const unsigned char *input,
@@ -166,6 +173,49 @@ static int wait_until(const struct timespec *deadline)
     }
 }
 
+static void *receive_openbsd_audio(void *unused)
+{
+    (void)unused;
+    struct pollfd pfd = { .fd = socket_fd, .events = POLLIN };
+    unsigned char packet[PACKET_SIZE + 1], audio[BLOCK_SIZE];
+
+    for (;;) {
+        int ready = poll(&pfd, 1, 100);
+        if (ready < 0) {
+            if (errno == EINTR)
+                continue;
+            perror("poll");
+            atomic_store(&receive_failed, 1);
+            break;
+        }
+
+        if (ready == 0) {
+            if (atomic_load(&sending_done))
+                break;
+            continue;
+        }
+
+        ssize_t size = recv(socket_fd, packet, sizeof packet, 0);
+        if (size < 0) {
+            if (errno == EINTR)
+                continue;
+            perror("recv");
+            atomic_store(&receive_failed, 1);
+            break;
+        }
+
+        if (size == PACKET_SIZE &&
+            unseal(key, packet, (int)size, audio) == 0 &&
+            fwrite(audio, 1, sizeof audio, received_file) != sizeof audio) {
+            perror("write openbsd-audio.raw");
+            atomic_store(&receive_failed, 1);
+            break;
+        }
+    }
+
+    return NULL;
+}
+
 int main(int argc, char **argv)
 {
     struct sockaddr_in server = {
@@ -178,6 +228,8 @@ int main(int argc, char **argv)
     FILE *input = NULL;
     int socket_fd = -1;
     int result = 1;
+    int receiver_started = 0;
+    pthread_t receiver;
     struct timespec next_send;
     uint64_t input_frames, output_frames, output_frame = 0;
     unsigned long blocks_sent = 0;
@@ -243,6 +295,19 @@ int main(int argc, char **argv)
     transmit_sequence =
         (uint64_t)now.tv_sec * 1000000000ULL + (uint64_t)now.tv_nsec;
 
+    received_file = fopen("openbsd-audio.raw", "wb");
+    if (!received_file) {
+        perror("openbsd-audio.raw");
+        goto done;
+    }
+
+    int error = pthread_create(&receiver, NULL, receive_openbsd_audio, NULL);
+    if (error) {
+        fprintf(stderr, "pthread_create: %s\n", strerror(error));
+        goto done;
+    }
+    receiver_started = 1;
+
     while (output_frame < output_frames) {
         unsigned char audio[BLOCK_SIZE] = {0};
         unsigned char packet[PACKET_SIZE];
@@ -287,6 +352,14 @@ int main(int argc, char **argv)
     result = 0;
 
 done:
+    if (receiver_started) {
+        atomic_store(&sending_done, 1);
+        pthread_join(receiver, NULL);
+        if (atomic_load(&receive_failed))
+            result = 1;
+    }
+    if (received_file)
+        fclose(received_file);
     if (input)
         fclose(input);
     if (socket_fd >= 0)
