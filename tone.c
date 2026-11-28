@@ -39,7 +39,8 @@ static int crypt_aes(int encrypt, const unsigned char *key,
         ccNoPadding, iv, key, 32, NULL, 0, 0, kCCModeOptionCTR_BE, &ctx);
 
     if (s == kCCSuccess)
-        s = CCCryptorUpdate(ctx, input, BLOCK_SIZE, output, BLOCK_SIZE, &written);
+        s = CCCryptorUpdate(ctx, input, BLOCK_SIZE, output, BLOCK_SIZE,
+                            &written);
     if (s == kCCSuccess)
         s = CCCryptorFinal(ctx, extra, sizeof extra, &final);
 
@@ -94,7 +95,11 @@ static int wav_data(const unsigned char *w, size_t n,
             *size = len;
         }
 
-        off += len + (len & 1);
+        off += len;
+        if (len & 1) {
+            if (off == n) return -1;
+            ++off;
+        }
     }
 
     return format && *pcm && *size % 4 == 0 ? 0 : -1;
@@ -117,9 +122,9 @@ static int16_t sample_at(const unsigned char *pcm, uint64_t frames,
     uint64_t frame = pos / OUT_RATE;
     uint32_t frac = pos % OUT_RATE;
     uint64_t next = frame + 1 < frames ? frame + 1 : frame;
+    int32_t a = mono(pcm, frame), b = mono(pcm, next);
 
-    return mono(pcm, frame) +
-           (int64_t)(mono(pcm, next) - mono(pcm, frame)) * frac / OUT_RATE;
+    return a + (int64_t)(b - a) * frac / OUT_RATE;
 }
 
 static uint64_t block_at(const struct timespec *start,
@@ -128,12 +133,16 @@ static uint64_t block_at(const struct timespec *start,
     int64_t sec = now->tv_sec - start->tv_sec;
     int64_t nsec = now->tv_nsec - start->tv_nsec;
 
-    if (nsec < 0) { --sec; nsec += 1000000000L; }
+    if (nsec < 0) {
+        --sec;
+        nsec += 1000000000L;
+    }
     if (sec < 0) return 0;
     return ((uint64_t)sec * 1000000000ULL + nsec) / INTERVAL_NS;
 }
 
-static struct timespec deadline_at(const struct timespec *start, uint64_t block)
+static struct timespec deadline_at(const struct timespec *start,
+                                   uint64_t block)
 {
     uint64_t ns = block * INTERVAL_NS;
     struct timespec t = {
@@ -156,9 +165,12 @@ static int wait_until(const struct timespec *deadline)
         if (clock_gettime(CLOCK_MONOTONIC, &now) < 0) return -1;
         rem.tv_sec = deadline->tv_sec - now.tv_sec;
         rem.tv_nsec = deadline->tv_nsec - now.tv_nsec;
-        if (rem.tv_nsec < 0) { --rem.tv_sec; rem.tv_nsec += 1000000000L; }
+        if (rem.tv_nsec < 0) {
+            --rem.tv_sec;
+            rem.tv_nsec += 1000000000L;
+        }
         if (rem.tv_sec < 0 || (!rem.tv_sec && !rem.tv_nsec)) return 0;
-        if (!nanosleep(&rem, NULL) || errno == EINTR) continue;
+        if (nanosleep(&rem, NULL) == 0 || errno == EINTR) continue;
         return -1;
     }
 }
@@ -199,13 +211,16 @@ static void *receive_audio(void *unused)
         }
         if (atomic_load(&done)) break;
     }
+
     return NULL;
 }
 
 int main(int argc, char **argv)
 {
-    struct sockaddr_in server = { .sin_family = AF_INET,
-                                  .sin_port = htons(49321) };
+    struct sockaddr_in server = {
+        .sin_family = AF_INET,
+        .sin_port = htons(49321)
+    };
     unsigned char *wav = NULL;
     const unsigned char *pcm = NULL;
     size_t pcm_size = 0;
@@ -220,8 +235,14 @@ int main(int argc, char **argv)
     }
 
     input = fopen("anthem.wav", "rb");
-    if (!input) { perror("anthem.wav"); goto out; }
-    if (fseek(input, 0, SEEK_END)) { perror("seek"); goto out; }
+    if (!input) {
+        perror("anthem.wav");
+        goto out;
+    }
+    if (fseek(input, 0, SEEK_END)) {
+        perror("seek");
+        goto out;
+    }
 
     long length = ftell(input);
     if (length <= 0 || fseek(input, 0, SEEK_SET)) {
@@ -230,7 +251,10 @@ int main(int argc, char **argv)
     }
 
     wav = malloc((size_t)length);
-    if (!wav) { perror("malloc"); goto out; }
+    if (!wav) {
+        perror("malloc");
+        goto out;
+    }
     if (fread(wav, 1, (size_t)length, input) != (size_t)length) {
         fprintf(stderr, "read anthem.wav failed\n");
         goto out;
@@ -245,12 +269,18 @@ int main(int argc, char **argv)
 
     uint64_t frames = pcm_size / 4;
     uint64_t outputs = frames * OUT_RATE / IN_RATE;
-    if (!outputs) { fprintf(stderr, "WAV contains no audio\n"); goto out; }
-    if (BLOCK_SIZE % 2 || outputs % SAMPLES_PER_PACKET) {
-        fprintf(stderr, "audio length must align to full packets\n");
+
+    if (!outputs) {
+        fprintf(stderr, "WAV contains no audio\n");
         goto out;
     }
-    uint64_t blocks = outputs / SAMPLES_PER_PACKET;
+    if (BLOCK_SIZE % 2 || SAMPLES_PER_PACKET == 0) {
+        fprintf(stderr, "invalid packet size\n");
+        goto out;
+    }
+
+    uint64_t blocks =
+        (outputs + SAMPLES_PER_PACKET - 1) / SAMPLES_PER_PACKET;
 
     fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (fd < 0 || connect(fd, (struct sockaddr *)&server, sizeof server) < 0) {
@@ -280,7 +310,10 @@ int main(int argc, char **argv)
     transmit_sequence = (uint64_t)now.tv_sec * 1000000000ULL + now.tv_nsec;
 
     received = fopen("openbsd-audio.raw", "wb");
-    if (!received) { perror("openbsd-audio.raw"); goto out; }
+    if (!received) {
+        perror("openbsd-audio.raw");
+        goto out;
+    }
 
     int err = pthread_create(&thread, NULL, receive_audio, NULL);
     if (err) {
@@ -305,20 +338,29 @@ int main(int argc, char **argv)
         if (block >= blocks) break;
 
         struct timespec deadline = deadline_at(&start, block);
-        if (wait_until(&deadline) < 0) { perror("pacing"); goto out; }
+        if (wait_until(&deadline) < 0) {
+            perror("pacing");
+            goto out;
+        }
 
         if (clock_gettime(CLOCK_MONOTONIC, &now) < 0) {
             perror("clock_gettime");
             goto out;
         }
         current = block_at(&start, &now);
-        if (current > block) { block = current; continue; }
+        if (current > block) {
+            block = current;
+            continue;
+        }
 
         unsigned char audio[BLOCK_SIZE], packet[PACKET_SIZE];
         uint64_t first = block * SAMPLES_PER_PACKET;
 
         for (int i = 0; i < SAMPLES_PER_PACKET; ++i) {
-            uint16_t s = (uint16_t)sample_at(pcm, frames, first + i);
+            uint64_t sample = first + i;
+            uint16_t s = sample < outputs
+                ? (uint16_t)sample_at(pcm, frames, sample)
+                : 0;
             audio[2 * i] = s;
             audio[2 * i + 1] = s >> 8;
         }
@@ -333,14 +375,20 @@ int main(int argc, char **argv)
             goto out;
         }
         current = block_at(&start, &now);
-        if (current > block) { block = current; continue; }
+        if (current > block) {
+            block = current;
+            continue;
+        }
 
         ssize_t n = send(fd, packet, sizeof packet, 0);
         if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
             ++block;
             continue;
         }
-        if (n != (ssize_t)sizeof packet) { perror("send"); goto out; }
+        if (n != (ssize_t)sizeof packet) {
+            perror("send");
+            goto out;
+        }
         ++block;
     }
 
