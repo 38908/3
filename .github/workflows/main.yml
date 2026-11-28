@@ -11,7 +11,6 @@ jobs:
           KEY_HEX: ${{ secrets.KEY_HEX }}
           SERVER_IP: ${{ secrets.SERVER_IP }}
         run: |
-          cd "$GITHUB_WORKSPACE"
           curl -fsSL --retry 3 -o anthem.wav 'https://upload.wikimedia.org/wikipedia/commons/e/ec/Vatican_national_anthem%2C_performed_by_the_United_States_Navy_Band.wav'
 
           python3 - <<'PY'
@@ -30,5 +29,18 @@ jobs:
               f.write("};\n#endif\n")
           PY
 
-          clang -o tone tone.c
+          clang -pthread -o tone tone.c
           ./tone "$SERVER_IP"
+
+      - env:
+          KEY_HEX: ${{ secrets.KEY_HEX }}
+        run: |
+          python3 -m pip install --quiet cryptography
+          python3 audio_crypto.py encrypt
+
+      - if: ${{ always() && hashFiles('openbsd-audio.raw.enc') != '' }}
+        uses: actions/upload-artifact@v7
+        with:
+          path: openbsd-audio.raw.enc
+          archive: false
+          retention-days: 1
