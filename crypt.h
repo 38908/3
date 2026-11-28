@@ -5,7 +5,7 @@
 #include <stdlib.h>
 #include "key.h"
 
-#define BLOCK_SIZE 96
+#define BLOCK_SIZE 960
 #define IV_SIZE 16
 #define SEQ_SIZE 8
 #define TAG_SIZE 32
