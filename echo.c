@@ -1,11 +1,42 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <stdint.h>
-#include <stdio.h>
-#include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
+#include <CommonCrypto/CommonCryptor.h>
+#include <CommonCrypto/CommonHMAC.h>
 #include "crypt.h"
+
+static int crypt_aes(int encrypt, const unsigned char *key,
+                     const unsigned char *iv, const unsigned char *input,
+                     unsigned char *output)
+{
+    CCCryptorRef ctx = NULL;
+    unsigned char extra[16];
+    size_t written = 0, final = 0;
+
+    CCCryptorStatus s = CCCryptorCreateWithMode(
+        encrypt ? kCCEncrypt : kCCDecrypt, kCCModeCTR, kCCAlgorithmAES,
+        ccNoPadding, iv, key, 32, NULL, 0, 0, kCCModeOptionCTR_BE, &ctx);
+
+    if (s == kCCSuccess)
+        s = CCCryptorUpdate(ctx, input, BLOCK_SIZE, output, BLOCK_SIZE,
+                            &written);
+    if (s == kCCSuccess)
+        s = CCCryptorFinal(ctx, extra, sizeof extra, &final);
+    if (ctx)
+        CCCryptorRelease(ctx);
+
+    return s == kCCSuccess && written == BLOCK_SIZE && final == 0 ? 0 : -1;
+}
+
+static int make_mac(const unsigned char *key, const unsigned char *packet,
+                    unsigned char *tag)
+{
+    CCHmac(kCCHmacAlgSHA256, key, 32, packet,
+           IV_SIZE + SEQ_SIZE + BLOCK_SIZE, tag);
+    return 0;
+}
 
 int main(int argc, char **argv)
 {
