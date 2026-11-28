@@ -1,0 +1,258 @@
+on: workflow_dispatch
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - run: |
+          python3 - <<'PY'
+          from secrets import token_bytes
+
+          key = token_bytes(128)
+
+          with open("key.h", "w") as f:
+              f.write("#ifndef KEY_H\n#define KEY_H\n")
+              f.write("static const unsigned char key[128] = {\n")
+              for i in range(0, 128, 16):
+                  row = ", ".join(f"0x{b:02x}" for b in key[i:i + 16])
+                  f.write(f"    {row},\n")
+              f.write("};\n#endif\n")
+          PY
+
+          cat > crypt.h <<'EOF'
+          #ifndef CRYPT_H
+          #define CRYPT_H
+
+          #include <stdint.h>
+          #include <stdlib.h>
+          #include "key.h"
+
+          #define BLOCK_SIZE 960
+          #define IV_SIZE 16
+          #define SEQ_SIZE 8
+          #define TAG_SIZE 32
+          #define PACKET_SIZE (IV_SIZE + SEQ_SIZE + BLOCK_SIZE + TAG_SIZE)
+
+          static int crypt_aes(int, const unsigned char *, const unsigned char *,
+                               const unsigned char *, unsigned char *);
+          static int make_mac(const unsigned char *, const unsigned char *,
+                              unsigned char *);
+
+          static uint64_t transmit_sequence, receive_sequence;
+          static int received_sequence;
+
+          static int seal(const unsigned char *key, const unsigned char *plain,
+                          unsigned char *packet)
+          {
+              uint64_t sequence = transmit_sequence++;
+
+              arc4random_buf(packet, IV_SIZE);
+              for (int i = SEQ_SIZE - 1; i >= 0; --i) {
+                  packet[IV_SIZE + i] = (unsigned char)sequence;
+                  sequence >>= 8;
+              }
+
+              return crypt_aes(1, key, packet, plain,
+                               packet + IV_SIZE + SEQ_SIZE) ||
+                     make_mac(key + 32, packet,
+                              packet + IV_SIZE + SEQ_SIZE + BLOCK_SIZE);
+          }
+
+          static int unseal(const unsigned char *key, const unsigned char *packet,
+                            int size, unsigned char *plain)
+          {
+              unsigned char tag[TAG_SIZE], difference = 0;
+              uint64_t sequence = 0;
+
+              if (size != PACKET_SIZE || make_mac(key + 32, packet, tag))
+                  return -1;
+
+              for (int i = 0; i < TAG_SIZE; ++i)
+                  difference |= tag[i] ^
+                      packet[IV_SIZE + SEQ_SIZE + BLOCK_SIZE + i];
+              if (difference)
+                  return -1;
+
+              for (int i = 0; i < SEQ_SIZE; ++i)
+                  sequence = (sequence << 8) | packet[IV_SIZE + i];
+              if (received_sequence && sequence <= receive_sequence)
+                  return -1;
+
+              if (crypt_aes(0, key, packet,
+                            packet + IV_SIZE + SEQ_SIZE, plain))
+                  return -1;
+
+              receive_sequence = sequence;
+              received_sequence = 1;
+              return 0;
+          }
+
+          #endif
+          EOF
+
+          cat > mac_client.c <<'EOF'
+          #include <AudioToolbox/AudioToolbox.h>
+          #include <CoreFoundation/CoreFoundation.h>
+          #include <CommonCrypto/CommonCryptor.h>
+          #include <CommonCrypto/CommonHMAC.h>
+          #include <arpa/inet.h>
+          #include <fcntl.h>
+          #include <string.h>
+          #include <sys/socket.h>
+          #include <unistd.h>
+          #include "crypt.h"
+
+          static int socket_fd = -1;
+          static AudioQueueRef input_queue, output_queue;
+
+          static AudioStreamBasicDescription format = {
+              .mSampleRate = 48000,
+              .mFormatID = kAudioFormatLinearPCM,
+              .mFormatFlags = kAudioFormatFlagIsSignedInteger |
+                              kAudioFormatFlagIsPacked,
+              .mBytesPerPacket = 2,
+              .mFramesPerPacket = 1,
+              .mBytesPerFrame = 2,
+              .mChannelsPerFrame = 1,
+              .mBitsPerChannel = 16
+          };
+
+          static int crypt_aes(int encrypt, const unsigned char *key,
+                               const unsigned char *iv,
+                               const unsigned char *input,
+                               unsigned char *output)
+          {
+              CCCryptorRef context = NULL;
+              unsigned char extra[16];
+              size_t written = 0, final = 0;
+
+              CCCryptorStatus status =
+                  CCCryptorCreateWithMode(encrypt ? kCCEncrypt : kCCDecrypt,
+                      kCCModeCTR, kCCAlgorithmAES, ccNoPadding, iv, key, 32,
+                      NULL, 0, 0, kCCModeOptionCTR_BE, &context);
+
+              if (status != kCCSuccess) {
+                  if (context)
+                      CCCryptorRelease(context);
+                  return -1;
+              }
+
+              status = CCCryptorUpdate(context, input, BLOCK_SIZE, output,
+                                       BLOCK_SIZE, &written);
+              if (status == kCCSuccess)
+                  status = CCCryptorFinal(context, extra, sizeof extra, &final);
+
+              CCCryptorRelease(context);
+              return status == kCCSuccess && written == BLOCK_SIZE && final == 0
+                     ? 0 : -1;
+          }
+
+          static int make_mac(const unsigned char *key,
+                              const unsigned char *packet,
+                              unsigned char *tag)
+          {
+              CCHmac(kCCHmacAlgSHA256, key, 32, packet,
+                     IV_SIZE + SEQ_SIZE + BLOCK_SIZE, tag);
+              return 0;
+          }
+
+          static void capture(void *unused, AudioQueueRef queue,
+                              AudioQueueBufferRef buffer,
+                              const AudioTimeStamp *time, UInt32 packets,
+                              const AudioStreamPacketDescription *description)
+          {
+              unsigned char packet[PACKET_SIZE];
+
+              (void)unused;
+              (void)time;
+              (void)packets;
+              (void)description;
+
+              if (buffer->mAudioDataByteSize == BLOCK_SIZE &&
+                  seal(key + 64, buffer->mAudioData, packet) == 0)
+                  (void)send(socket_fd, packet, sizeof packet, 0);
+
+              (void)AudioQueueEnqueueBuffer(queue, buffer, 0, NULL);
+          }
+
+          static void playback(void *unused, AudioQueueRef queue,
+                              AudioQueueBufferRef buffer)
+          {
+              unsigned char packet[PACKET_SIZE + 1];
+              unsigned char audio[BLOCK_SIZE];
+
+              (void)unused;
+              memset(buffer->mAudioData, 0, BLOCK_SIZE);
+
+              ssize_t size = recv(socket_fd, packet, sizeof packet, 0);
+              if (size == PACKET_SIZE &&
+                  unseal(key, packet, (int)size, audio) == 0)
+                  memcpy(buffer->mAudioData, audio, BLOCK_SIZE);
+
+              buffer->mAudioDataByteSize = BLOCK_SIZE;
+              (void)AudioQueueEnqueueBuffer(queue, buffer, 0, NULL);
+          }
+
+          #define CHECK(call) do { if ((status = (call)) != noErr) goto done; } while (0)
+
+          int main(int argc, char **argv)
+          {
+              OSStatus status;
+              int result = 1, flags;
+              struct sockaddr_in peer = {
+                  .sin_family = AF_INET,
+                  .sin_port = htons(49321)
+              };
+
+              if (argc != 2 || inet_pton(AF_INET, argv[1], &peer.sin_addr) != 1)
+                  return 2;
+
+              socket_fd = socket(AF_INET, SOCK_DGRAM, 0);
+              if (socket_fd < 0 ||
+                  connect(socket_fd, (struct sockaddr *)&peer, sizeof peer) < 0 ||
+                  (flags = fcntl(socket_fd, F_GETFL, 0)) < 0 ||
+                  fcntl(socket_fd, F_SETFL, flags | O_NONBLOCK) < 0)
+                  goto done;
+
+              CHECK(AudioQueueNewInput(&format, capture, NULL, NULL, NULL, 0,
+                                       &input_queue));
+              CHECK(AudioQueueNewOutput(&format, playback, NULL, NULL, NULL, 0,
+                                        &output_queue));
+
+              for (int i = 0; i < 3; ++i) {
+                  AudioQueueBufferRef input, output;
+
+                  CHECK(AudioQueueAllocateBuffer(input_queue, BLOCK_SIZE, &input));
+                  CHECK(AudioQueueEnqueueBuffer(input_queue, input, 0, NULL));
+
+                  CHECK(AudioQueueAllocateBuffer(output_queue, BLOCK_SIZE, &output));
+                  memset(output->mAudioData, 0, BLOCK_SIZE);
+                  output->mAudioDataByteSize = BLOCK_SIZE;
+                  CHECK(AudioQueueEnqueueBuffer(output_queue, output, 0, NULL));
+              }
+
+              CHECK(AudioQueueStart(output_queue, NULL));
+              CHECK(AudioQueueStart(input_queue, NULL));
+              result = 0;
+              CFRunLoopRun();
+
+          done:
+              if (input_queue) {
+                  (void)AudioQueueStop(input_queue, true);
+                  (void)AudioQueueDispose(input_queue, true);
+              }
+              if (output_queue) {
+                  (void)AudioQueueStop(output_queue, true);
+                  (void)AudioQueueDispose(output_queue, true);
+              }
+              if (socket_fd >= 0)
+                  close(socket_fd);
+
+              return result;
+          }
+          EOF
+
+          clang -std=c11 -Wall -Wextra mac_client.c \
+            -framework AudioToolbox \
+            -framework CoreFoundation \
+            -o mac-client
