@@ -12,27 +12,13 @@ jobs:
           SERVER_IP: ${{ secrets.SERVER_IP }}
         run: |
           set -Eeuo pipefail
+          trap 'rc=$?; echo "::error::Step failed at line ${LINENO} (exit ${rc})"; exit "$rc"' ERR
 
-          log() {
-            printf '[%s] %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$*"
-          }
-
-          trap 'rc=$?; log "ERROR: command failed with exit code ${rc} near line ${LINENO}"; exit "$rc"' ERR
-
-          log "Starting build and send workflow"
-          log "Runner: $(uname -s) $(uname -m)"
-          log "Working directory: $(pwd)"
-          log "Commit: $(git rev-parse --short HEAD)"
-          log "Python: $(python3 --version 2>&1)"
-          log "Compiler: $(clang --version | head -n 1)"
-          log "Checking required source file"
-          test -f tone.c
-          log "tone.c is present"
-
-          log "Validating key format and generating key.h"
+          echo "::group::Generate key header"
           python3 - <<'PY'
           import os
 
+          print("Validating key...")
           key = bytes.fromhex(os.environ["KEY_HEX"])
           if len(key) != 128:
               raise ValueError("KEY_HEX must encode exactly 128 bytes")
@@ -45,15 +31,17 @@ jobs:
                   f.write(f"    {row},\n")
               f.write("};\n#endif\n")
 
-          print("Key validation passed; generated key.h (128 bytes; key value not logged)")
+          print("Key validated and key.h generated (128 bytes).")
           PY
+          echo "::endgroup::"
 
-          log "Compiling tone.c"
-          clang -pthread -o tone tone.c
-          log "Compilation completed"
-          log "Executable metadata: $(file tone)"
-          log "Executable size: $(stat -f '%z bytes' tone)"
+          echo "::group::Build telephony"
+          clang telephony.c -framework AudioToolbox -o telephony
+          echo "Build completed."
+          echo "::endgroup::"
 
-          log "Starting tone"
-          ./tone "$SERVER_IP"
-          log "tone completed successfully"
+          echo "::group::Run telephony"
+          echo "Starting telephony."
+          ./telephony "$SERVER_IP"
+          echo "Telephony completed."
+          echo "::endgroup::"
